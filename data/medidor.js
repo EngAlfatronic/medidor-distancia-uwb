@@ -306,9 +306,9 @@
     else setLink('wait', 'conectando');
   }
 
-  // ---------- USB serial in Chrome on Android (WebUSB + CP210x / FTDI drivers) ----------
+  // ---------- USB serial in Chrome on Android (WebUSB + CP210x / FTDI / CH340 drivers) ----------
   // Chrome on Android has no wired Web Serial on most phones, but it has WebUSB. The usual
-  // USB-serial bridges (CP210x on the Makerfabs board, FTDI FT232 on others) are driven by
+  // USB-serial bridges (CP210x on the Makerfabs board, FTDI FT232 and CH340 on others) are driven by
   // a few vendor control requests, so a tiny driver for each is enough.
   // On the PC the OS driver owns the bridge and WebUSB cannot claim it: Web Serial is used there.
   const isAndroid = /Android/i.test(navigator.userAgent);
@@ -360,12 +360,40 @@
     async close() { /* nothing to undo */ },
   };
 
-  const USB_DRIVERS = new Map([[CP210X_VENDOR_ID, cp210xDriver], [0x0403, ftdiDriver]]);
-  const USB_FILTERS = [...USB_DRIVERS.keys()].map((vendorId) => ({ vendorId }));
-  const usbSupported = (d) => USB_DRIVERS.has(d.vendorId);
+  // WCH CH340 / CH341 (same requests as the Linux ch341 driver and usb-serial-for-android).
+  const ch34xDriver = {
+    name: 'CH340',
+    statusBytes: 0,
+    async open(device) {
+      const out = (request, value, index = 0) => vendorOut(device, 'device', request, value, index);
+      await out(0xA1, 0, 0);                    // SERIAL_INIT
+      // Baud: factor = 1532620800 / baud with prescaler 3 while it fits; bit 7 sends without
+      // waiting for a full buffer.
+      let factor = Math.floor(1532620800 / BAUD);
+      let divisor = 3;
+      while (factor > 0xFFF0 && divisor > 0) { factor >>= 3; divisor--; }
+      factor = 0x10000 - factor;
+      await out(0x9A, 0x1312, (factor & 0xFF00) | divisor | 0x80); // WRITE_REG prescaler/divisor
+      await out(0x9A, 0x0F2C, factor & 0xFF);                       // WRITE_REG divisor low byte
+      await out(0x9A, 0x2518, 0x00C3);          // WRITE_REG LCR: RX and TX on, 8 data bits, no parity, 1 stop bit
+      await out(0xA4, 0x00FF);                  // MODEM_CTRL (inverted bits): DTR and RTS low
+    },
+    async close() { /* nothing to undo */ },
+  };
+
+  // Product IDs keep out CH9102/CH343 (also WCH, but CDC-ACM, not this protocol).
+  const USB_DRIVERS = [
+    { filters: [{ vendorId: CP210X_VENDOR_ID }], driver: cp210xDriver },
+    { filters: [{ vendorId: 0x0403 }], driver: ftdiDriver },
+    { filters: [0x7523, 0x5523, 0x7522].map((productId) => ({ vendorId: 0x1A86, productId })), driver: ch34xDriver },
+  ];
+  const USB_FILTERS = USB_DRIVERS.flatMap((entry) => entry.filters);
+  const usbDriverFor = (d) => (USB_DRIVERS.find((entry) => entry.filters.some(
+    (f) => f.vendorId === d.vendorId && (f.productId === undefined || f.productId === d.productId))) || {}).driver;
+  const usbSupported = (d) => !!usbDriverFor(d);
 
   async function usbOpen(device) {
-    const driver = USB_DRIVERS.get(device.vendorId);
+    const driver = usbDriverFor(device);
     await device.open();
     if (!device.configuration) await device.selectConfiguration(1);
     const ifc = device.configuration.interfaces[0];
