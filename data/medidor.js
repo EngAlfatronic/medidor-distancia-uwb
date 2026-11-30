@@ -306,9 +306,9 @@
     else setLink('wait', 'conectando');
   }
 
-  // ---------- USB serial in Chrome on Android (WebUSB + CP210x / FTDI / CH340 drivers) ----------
+  // ---------- USB serial in Chrome on Android (WebUSB + CP210x / FTDI / CH340 / CDC-ACM drivers) ----------
   // Chrome on Android has no wired Web Serial on most phones, but it has WebUSB. The usual
-  // USB-serial bridges (CP210x on the Makerfabs board, FTDI FT232 and CH340 on others) are driven by
+  // USB-serial bridges (CP210x on the Makerfabs board, FTDI FT232, CH340, CDC-ACM on others) are driven by
   // a few vendor control requests, so a tiny driver for each is enough.
   // On the PC the OS driver owns the bridge and WebUSB cannot claim it: Web Serial is used there.
   const isAndroid = /Android/i.test(navigator.userAgent);
@@ -381,26 +381,70 @@
     async close() { /* nothing to undo */ },
   };
 
-  // Product IDs keep out CH9102/CH343 (also WCH, but CDC-ACM, not this protocol).
+  // Standard USB CDC-ACM: CH9102 / CH343 bridges and boards with native USB (ESP32-S2/S3/C3,
+  // RP2040, ...). Control requests go to the communication interface, data comes from the
+  // separate data interface.
+  const CDC_COMM = 0x02;
+  const CDC_DATA = 0x0A;
+  const WCH_VENDOR_ID = 0x1A86;
+  const cdcAcmDriver = {
+    name: 'CDC',
+    statusBytes: 0,
+    interfaces(config) {
+      const ofClass = (cls) => config.interfaces.find((i) => i.alternates.some((a) => a.interfaceClass === cls));
+      return { control: ofClass(CDC_COMM), data: ofClass(CDC_DATA) };
+    },
+    async open(device) {
+      const out = (request, value, data) => device.controlTransferOut(
+        { requestType: 'class', recipient: 'interface', request, value, index: usb.ifc }, data);
+      const coding = new DataView(new ArrayBuffer(7));
+      coding.setUint32(0, BAUD, true); // dwDTERate
+      coding.setUint8(4, 0);           // 1 stop bit
+      coding.setUint8(5, 0);           // no parity
+      coding.setUint8(6, 8);           // 8 data bits
+      await out(0x20, 0, coding.buffer); // SET_LINE_CODING
+      // A bridge (CH9102/CH343) drives the ESP32 auto-reset circuit: keep DTR and RTS low.
+      // Native USB stacks (TinyUSB) only send while DTR is set; DTR alone never resets the chip.
+      await out(0x22, device.vendorId === WCH_VENDOR_ID ? 0x0000 : 0x0001); // SET_CONTROL_LINE_STATE
+    },
+    async close(device) {
+      await device.controlTransferOut(
+        { requestType: 'class', recipient: 'interface', request: 0x22, value: 0, index: usb.ifc });
+    },
+  };
+
+  // Vendor drivers first. Product IDs keep CH9102/CH343 (WCH too, but CDC-ACM) on the CDC driver.
   const USB_DRIVERS = [
     { filters: [{ vendorId: CP210X_VENDOR_ID }], driver: cp210xDriver },
     { filters: [{ vendorId: 0x0403 }], driver: ftdiDriver },
-    { filters: [0x7523, 0x5523, 0x7522].map((productId) => ({ vendorId: 0x1A86, productId })), driver: ch34xDriver },
+    { filters: [0x7523, 0x5523, 0x7522].map((productId) => ({ vendorId: WCH_VENDOR_ID, productId })), driver: ch34xDriver },
+    { filters: [{ classCode: CDC_COMM }], driver: cdcAcmDriver },
   ];
   const USB_FILTERS = USB_DRIVERS.flatMap((entry) => entry.filters);
-  const usbDriverFor = (d) => (USB_DRIVERS.find((entry) => entry.filters.some(
-    (f) => f.vendorId === d.vendorId && (f.productId === undefined || f.productId === d.productId))) || {}).driver;
+  const hasCdcAcm = (d) => d.deviceClass === CDC_COMM || (d.configurations || []).some((c) => {
+    const { control, data } = cdcAcmDriver.interfaces(c);
+    return control && data;
+  });
+  const usbFilterMatches = (f, d) => (f.classCode !== undefined
+    ? hasCdcAcm(d)
+    : f.vendorId === d.vendorId && (f.productId === undefined || f.productId === d.productId));
+  const usbDriverFor = (d) => (USB_DRIVERS.find((entry) => entry.filters.some((f) => usbFilterMatches(f, d))) || {}).driver;
   const usbSupported = (d) => !!usbDriverFor(d);
 
   async function usbOpen(device) {
     const driver = usbDriverFor(device);
     await device.open();
     if (!device.configuration) await device.selectConfiguration(1);
-    const ifc = device.configuration.interfaces[0];
-    await device.claimInterface(ifc.interfaceNumber);
-    const ep = ifc.alternate.endpoints.find((e) => e.direction === 'in' && e.type === 'bulk');
+    const config = device.configuration;
+    // Vendor bridges have one interface for everything; CDC-ACM splits control and data.
+    const { control, data } = driver.interfaces
+      ? driver.interfaces(config)
+      : { control: config.interfaces[0], data: config.interfaces[0] };
+    if (!control || !data) throw new Error('interface serial não encontrada');
+    for (const ifc of new Set([control, data])) await device.claimInterface(ifc.interfaceNumber);
+    const ep = data.alternate.endpoints.find((e) => e.direction === 'in' && e.type === 'bulk');
     if (!ep) throw new Error('endpoint de leitura não encontrado');
-    usb.ifc = ifc.interfaceNumber;
+    usb.ifc = control.interfaceNumber;
     usb.epIn = ep.endpointNumber;
     usb.packetSize = ep.packetSize;
     usb.driver = driver;
