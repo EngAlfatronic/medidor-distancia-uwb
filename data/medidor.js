@@ -245,6 +245,7 @@
 
   async function serialConnect() {
     if (isNative) return nativeConnect();
+    if (useWebUsb) return usbConnect();
     if (!('serial' in navigator)) {
       hint(window.isSecureContext
         ? 'Este navegador não tem Web Serial. Use Chrome ou Edge (no Brave, ative em brave://flags a opção "Web Serial API").'
@@ -296,9 +297,109 @@
     serial.port = null;
     try { if (serial.reader) await serial.reader.cancel(); } catch (e) { /* already closed */ }
     try { await port.close(); } catch (e) { /* already closed */ }
+    showSerialClosed();
+  }
+
+  function showSerialClosed() {
     el.btnSerial.textContent = 'Serial USB';
     if (noBoardServer) setLink('down', 'sem placa');
     else setLink('wait', 'conectando');
+  }
+
+  // ---------- USB serial in Chrome on Android (WebUSB + CP210x driver) ----------
+  // Chrome on Android has no wired Web Serial on most phones, but it has WebUSB. The board's
+  // USB bridge is a CP210x, driven by a few vendor control requests, so a tiny driver does.
+  // On the PC the OS driver owns the CP210x and WebUSB cannot claim it: Web Serial is used there.
+  const isAndroid = /Android/i.test(navigator.userAgent);
+  const useWebUsb = !isNative && 'usb' in navigator && (isAndroid || !('serial' in navigator));
+  const CP210X = { IFC_ENABLE: 0x00, SET_LINE_CTL: 0x03, SET_MHS: 0x07, SET_BAUDRATE: 0x1E };
+  const usb = { device: null, ifc: 0, epIn: 0 };
+
+  function cp210x(device, request, value, data) {
+    return device.controlTransferOut(
+      { requestType: 'vendor', recipient: 'interface', request, value, index: usb.ifc }, data);
+  }
+
+  async function usbOpen(device) {
+    await device.open();
+    if (!device.configuration) await device.selectConfiguration(1);
+    const ifc = device.configuration.interfaces[0];
+    await device.claimInterface(ifc.interfaceNumber);
+    const ep = ifc.alternate.endpoints.find((e) => e.direction === 'in' && e.type === 'bulk');
+    if (!ep) throw new Error('endpoint de leitura não encontrado');
+    usb.ifc = ifc.interfaceNumber;
+    usb.epIn = ep.endpointNumber;
+    await cp210x(device, CP210X.IFC_ENABLE, 0x0001);
+    const baud = new DataView(new ArrayBuffer(4));
+    baud.setUint32(0, 115200, true);
+    await cp210x(device, CP210X.SET_BAUDRATE, 0, baud.buffer);
+    await cp210x(device, CP210X.SET_LINE_CTL, 0x0800); // 8 data bits, no parity, 1 stop bit
+    await cp210x(device, CP210X.SET_MHS, 0x0300);      // DTR and RTS low: don't hold the ESP32 in reset
+  }
+
+  async function usbConnect() {
+    if (serial.active || usb.device) return;
+    let device = null;
+    try {
+      // A board already allowed before connects without the picker.
+      const known = await navigator.usb.getDevices();
+      device = known.find((d) => d.vendorId === CP210X_VENDOR_ID)
+        || await navigator.usb.requestDevice({ filters: [{ vendorId: CP210X_VENDOR_ID }] });
+      usb.device = device;
+      await usbOpen(device);
+      serial.active = true;
+      el.btnSerial.textContent = 'Desconectar USB';
+      hint('');
+      lastSerialDataAt = performance.now();
+      setLink('wait', 'usb conectado');
+      usbRead();
+    } catch (e) {
+      usb.device = null;
+      try { if (device && device.opened) await device.close(); } catch (err) { /* already closed */ }
+      if (e.name !== 'NotFoundError') hint(`Não foi possível abrir a porta USB: ${e.message}`);
+      else if (!device) hint('Nenhuma placa escolhida. Ligue a placa no cabo OTG e toque em Serial USB.');
+    }
+  }
+
+  async function usbRead() {
+    const device = usb.device;
+    const decoder = new TextDecoder();
+    lineBuffer = '';
+    try {
+      while (serial.active && usb.device === device) {
+        const r = await device.transferIn(usb.epIn, 512);
+        if (r.status === 'stall') { await device.clearHalt('in', usb.epIn); continue; }
+        if (r.data && r.data.byteLength) feedSerial(decoder.decode(r.data, { stream: true }));
+      }
+    } catch (e) {
+      if (serial.active && usb.device === device) hint(`Conexão USB perdida: ${e.message}`);
+    }
+    if (usb.device === device) usbDisconnect();
+  }
+
+  async function usbDisconnect() {
+    const device = usb.device;
+    if (!device) return;
+    usb.device = null;
+    serial.active = false;
+    try { await cp210x(device, CP210X.IFC_ENABLE, 0x0000); } catch (e) { /* unplugged */ }
+    try { await device.close(); } catch (e) { /* already closed */ }
+    showSerialClosed();
+  }
+
+  function usbInit() {
+    navigator.usb.addEventListener('connect', (e) => {
+      if (e.device.vendorId === CP210X_VENDOR_ID && !serial.active) usbConnect(); // plug the cable -> connect
+    });
+    navigator.usb.addEventListener('disconnect', (e) => {
+      if (e.device !== usb.device) return;
+      hint('Dispositivo USB removido.');
+      usbDisconnect();
+    });
+    // A board allowed in an earlier visit and already plugged in: connect right away.
+    navigator.usb.getDevices().then((devices) => {
+      if (devices.some((d) => d.vendorId === CP210X_VENDOR_ID)) usbConnect();
+    }).catch(() => { /* stay disconnected */ });
   }
 
   let apiMissing = 0;        // consecutive 404s from /api/status
@@ -511,6 +612,7 @@
   el.btnSerial.addEventListener('click', () => {
     if (!serial.active) serialConnect();
     else if (isNative) nativeDisconnect();
+    else if (usb.device) usbDisconnect();
     else serialDisconnect();
   });
 
@@ -520,6 +622,7 @@
   animate();
   poll();
   if (isNative) nativeInit();
+  else if (useWebUsb) usbInit();
 
   // Installable/offline only where the page is hosted over https (not on the boards,
   // which serve plain http, and not inside the Android app).

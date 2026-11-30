@@ -1,6 +1,6 @@
 // Service worker for the hosted (https) copy of the app: makes it installable and lets
 // it open offline. The boards serve the app over plain http, where this is never registered.
-const CACHE = 'medidor-uwb-v1';
+const CACHE = 'medidor-uwb-v2';
 const SHELL = ['./', 'index.html', 'medidor.css', 'medidor.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (event) => {

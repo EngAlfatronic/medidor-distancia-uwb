@@ -58,7 +58,8 @@ Há três formas, todas com a mesma interface:
   placa para religar.
 - **Serial USB no navegador.** Abra o [app hospedado](https://engalfatronic.github.io/medidor-distancia-uwb/)
   no Chrome ou Edge do PC, ligue a placa no USB e clique em **Serial USB**. O app pode ser
-  instalado e funciona offline.
+  instalado e funciona offline. No celular Android, abra o mesmo link no Chrome, ligue a
+  placa por cabo OTG e toque em **Serial USB** (usa WebUSB com driver CP210x embutido).
 - **App Android.** Ligue a placa no celular por cabo OTG. Veja abaixo.
 
 As placas enviam o estado em JSON pela serial (115200 baud) dez vezes por segundo:
