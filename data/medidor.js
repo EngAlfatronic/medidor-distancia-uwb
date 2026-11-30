@@ -306,21 +306,66 @@
     else setLink('wait', 'conectando');
   }
 
-  // ---------- USB serial in Chrome on Android (WebUSB + CP210x driver) ----------
-  // Chrome on Android has no wired Web Serial on most phones, but it has WebUSB. The board's
-  // USB bridge is a CP210x, driven by a few vendor control requests, so a tiny driver does.
-  // On the PC the OS driver owns the CP210x and WebUSB cannot claim it: Web Serial is used there.
+  // ---------- USB serial in Chrome on Android (WebUSB + CP210x / FTDI drivers) ----------
+  // Chrome on Android has no wired Web Serial on most phones, but it has WebUSB. The usual
+  // USB-serial bridges (CP210x on the Makerfabs board, FTDI FT232 on others) are driven by
+  // a few vendor control requests, so a tiny driver for each is enough.
+  // On the PC the OS driver owns the bridge and WebUSB cannot claim it: Web Serial is used there.
   const isAndroid = /Android/i.test(navigator.userAgent);
   const useWebUsb = !isNative && 'usb' in navigator && (isAndroid || !('serial' in navigator));
-  const CP210X = { IFC_ENABLE: 0x00, SET_LINE_CTL: 0x03, SET_MHS: 0x07, SET_BAUDRATE: 0x1E };
-  const usb = { device: null, ifc: 0, epIn: 0 };
+  const BAUD = 115200;
+  const usb = { device: null, driver: null, ifc: 0, epIn: 0, packetSize: 64 };
 
-  function cp210x(device, request, value, data) {
-    return device.controlTransferOut(
-      { requestType: 'vendor', recipient: 'interface', request, value, index: usb.ifc }, data);
+  function vendorOut(device, recipient, request, value, index, data) {
+    return device.controlTransferOut({ requestType: 'vendor', recipient, request, value, index }, data);
   }
 
+  // Silicon Labs CP210x (AN571).
+  const cp210xDriver = {
+    name: 'CP210x',
+    statusBytes: 0,
+    async open(device) {
+      const out = (request, value, data) => vendorOut(device, 'interface', request, value, usb.ifc, data);
+      await out(0x00, 0x0001);                  // IFC_ENABLE
+      const baud = new DataView(new ArrayBuffer(4));
+      baud.setUint32(0, BAUD, true);
+      await out(0x1E, 0, baud.buffer);          // SET_BAUDRATE
+      await out(0x03, 0x0800);                  // SET_LINE_CTL: 8 data bits, no parity, 1 stop bit
+      await out(0x07, 0x0300);                  // SET_MHS: DTR and RTS low, don't hold the ESP32 in reset
+    },
+    async close(device) {
+      await vendorOut(device, 'interface', 0x00, 0x0000, usb.ifc); // IFC_ENABLE off
+    },
+  };
+
+  // FTDI FT232R / FT232H / FT2232 / FT-X (same requests as libftdi).
+  const ftdiDriver = {
+    name: 'FTDI',
+    statusBytes: 2, // every IN packet starts with 2 modem/line status bytes
+    async open(device) {
+      const port = usb.ifc + 1; // interface A = 1
+      const out = (request, value, index = port) => vendorOut(device, 'device', request, value, index);
+      await out(0x00, 0x0000);                  // SIO_RESET
+      // Baud divisor on the 3 MHz base clock, in 1/8 steps (fraction code per AN232B-05).
+      const div8 = Math.round((3000000 * 8) / BAUD);
+      const encoded = (div8 >> 3) | ([0, 3, 2, 4, 1, 5, 6, 7][div8 & 7] << 14);
+      // FT2232C/D (0x05xx), FT2232H (0x07xx), FT4232H (0x08xx), FT232H (0x09xx) want the port in the index.
+      const hType = [5, 7, 8, 9].includes(device.deviceVersionMajor);
+      const high = encoded >> 16;
+      await out(0x03, encoded & 0xFFFF, hType ? (high << 8) | port : high); // SIO_SET_BAUDRATE
+      await out(0x04, 0x0008);                  // SIO_SET_DATA: 8 data bits, no parity, 1 stop bit
+      await out(0x02, 0x0000);                  // SIO_SET_FLOW_CTRL: none
+      await out(0x01, 0x0300);                  // SIO_SET_MODEM_CTRL: DTR and RTS low
+    },
+    async close() { /* nothing to undo */ },
+  };
+
+  const USB_DRIVERS = new Map([[CP210X_VENDOR_ID, cp210xDriver], [0x0403, ftdiDriver]]);
+  const USB_FILTERS = [...USB_DRIVERS.keys()].map((vendorId) => ({ vendorId }));
+  const usbSupported = (d) => USB_DRIVERS.has(d.vendorId);
+
   async function usbOpen(device) {
+    const driver = USB_DRIVERS.get(device.vendorId);
     await device.open();
     if (!device.configuration) await device.selectConfiguration(1);
     const ifc = device.configuration.interfaces[0];
@@ -329,12 +374,9 @@
     if (!ep) throw new Error('endpoint de leitura não encontrado');
     usb.ifc = ifc.interfaceNumber;
     usb.epIn = ep.endpointNumber;
-    await cp210x(device, CP210X.IFC_ENABLE, 0x0001);
-    const baud = new DataView(new ArrayBuffer(4));
-    baud.setUint32(0, 115200, true);
-    await cp210x(device, CP210X.SET_BAUDRATE, 0, baud.buffer);
-    await cp210x(device, CP210X.SET_LINE_CTL, 0x0800); // 8 data bits, no parity, 1 stop bit
-    await cp210x(device, CP210X.SET_MHS, 0x0300);      // DTR and RTS low: don't hold the ESP32 in reset
+    usb.packetSize = ep.packetSize;
+    usb.driver = driver;
+    await driver.open(device);
   }
 
   async function usbConnect() {
@@ -343,15 +385,14 @@
     try {
       // A board already allowed before connects without the picker.
       const known = await navigator.usb.getDevices();
-      device = known.find((d) => d.vendorId === CP210X_VENDOR_ID)
-        || await navigator.usb.requestDevice({ filters: [{ vendorId: CP210X_VENDOR_ID }] });
+      device = known.find(usbSupported) || await navigator.usb.requestDevice({ filters: USB_FILTERS });
       usb.device = device;
       await usbOpen(device);
       serial.active = true;
       el.btnSerial.textContent = 'Desconectar USB';
       hint('');
       lastSerialDataAt = performance.now();
-      setLink('wait', 'usb conectado');
+      setLink('wait', `usb conectado · ${usb.driver.name}`);
       usbRead();
     } catch (e) {
       usb.device = null;
@@ -361,15 +402,32 @@
     }
   }
 
+  // Payload of one bulk IN transfer, without the per-packet status bytes some bridges add.
+  function usbPayload(data) {
+    const skip = usb.driver.statusBytes;
+    const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (!skip) return bytes;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += usb.packetSize) {
+      parts.push(bytes.subarray(i + skip, Math.min(i + usb.packetSize, bytes.length)));
+    }
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of parts) { out.set(p, at); at += p.length; }
+    return out;
+  }
+
   async function usbRead() {
     const device = usb.device;
     const decoder = new TextDecoder();
     lineBuffer = '';
     try {
       while (serial.active && usb.device === device) {
-        const r = await device.transferIn(usb.epIn, 512);
+        const r = await device.transferIn(usb.epIn, usb.packetSize * 8);
         if (r.status === 'stall') { await device.clearHalt('in', usb.epIn); continue; }
-        if (r.data && r.data.byteLength) feedSerial(decoder.decode(r.data, { stream: true }));
+        if (!r.data || !r.data.byteLength) continue;
+        const payload = usbPayload(r.data);
+        if (payload.length) feedSerial(decoder.decode(payload, { stream: true }));
       }
     } catch (e) {
       if (serial.active && usb.device === device) hint(`Conexão USB perdida: ${e.message}`);
@@ -382,14 +440,14 @@
     if (!device) return;
     usb.device = null;
     serial.active = false;
-    try { await cp210x(device, CP210X.IFC_ENABLE, 0x0000); } catch (e) { /* unplugged */ }
+    try { await usb.driver.close(device); } catch (e) { /* unplugged */ }
     try { await device.close(); } catch (e) { /* already closed */ }
     showSerialClosed();
   }
 
   function usbInit() {
     navigator.usb.addEventListener('connect', (e) => {
-      if (e.device.vendorId === CP210X_VENDOR_ID && !serial.active) usbConnect(); // plug the cable -> connect
+      if (usbSupported(e.device) && !serial.active) usbConnect(); // plug the cable -> connect
     });
     navigator.usb.addEventListener('disconnect', (e) => {
       if (e.device !== usb.device) return;
@@ -398,7 +456,7 @@
     });
     // A board allowed in an earlier visit and already plugged in: connect right away.
     navigator.usb.getDevices().then((devices) => {
-      if (devices.some((d) => d.vendorId === CP210X_VENDOR_ID)) usbConnect();
+      if (devices.some(usbSupported)) usbConnect();
     }).catch(() => { /* stay disconnected */ });
   }
 
